@@ -1,5 +1,6 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
+#include "Circuits.h"
 using namespace juce;
 using APVTS = AudioProcessorValueTreeState;
 
@@ -23,7 +24,7 @@ static APVTS::ParameterLayout layout()
         String id = ids[i];
         if (id.endsWith("On")) l.add(std::make_unique<AudioParameterBool>(ParameterID{id,1}, id, presets[0].v[i] > 0.5f));
         else if (id.endsWith("Type")) l.add(std::make_unique<AudioParameterChoice>(ParameterID{id,1}, id,
-                 id == "dType" ? StringArray{"Screamer","Governor","Big Fuzz","Distortion"} : StringArray{"Chorus","Flanger"}, (int) presets[0].v[i]));
+                 id == "dType" ? StringArray{"Screamer","Governor","Big Fuzz","Distortion"} : StringArray{"Chorus","Flanger","Uni-Vibe"}, (int) presets[0].v[i]));
         else {
             NormalisableRange<float> r(0.f, 1.f);
             if (id == "aBass" || id == "aMid" || id == "aTre") r = {-12.f, 12.f};
@@ -32,6 +33,11 @@ static APVTS::ParameterLayout layout()
             l.add(std::make_unique<AudioParameterFloat>(ParameterID{id,1}, id, r, presets[0].v[i]));
         }
     }
+    auto fl = [&](String id, float lo, float hi, float def) { l.add(std::make_unique<AudioParameterFloat>(ParameterID{id,1}, id, NormalisableRange<float>(lo, hi), def)); };
+    l.add(std::make_unique<AudioParameterBool>(ParameterID{"hOn",1}, "Whammy", false));
+    fl("hSemi", -12, 12, 12); fl("hMix", 0, 1, 1);
+    l.add(std::make_unique<AudioParameterBool>(ParameterID{"gOn",1}, "Graphic EQ", false));
+    for (int i = 0; i < 10; ++i) fl("g" + String(i), -12, 12, 0);
     return l;
 }
 
@@ -44,6 +50,10 @@ public:
     void loadPreset(int n) {
         current = n;
         for (int i = 0; i < 27; ++i) { auto* p = s.getParameter(ids[i]); p->setValueNotifyingHost(p->convertTo0to1(presets[n].v[i])); }
+        static const float slashEq[10] { -3,0,2,3,3,4,4,2,0,-2 };
+        auto set = [this](String id, float v) { auto* p = s.getParameter(id); p->setValueNotifyingHost(p->convertTo0to1(v)); };
+        set("hOn", 0); set("gOn", n == 4 ? 1.f : 0.f);
+        for (int i = 0; i < 10; ++i) set("g" + String(i), n == 4 ? slashEq[i] : 0.f);
     }
     bool isBusesLayoutSupported(const BusesLayout& b) const override {
         auto in = b.getMainInputChannelSet(), out = b.getMainOutputChannelSet();
@@ -59,7 +69,10 @@ public:
         delay.setMaximumDelayInSamples((int) (rate * 1.1) + 1); delay.prepare(spec);
         for (auto* o : { &os1, &os2 }) { o->setUsingIntegerLatency(true); o->initProcessing((size_t) block); o->reset(); }
         setLatencySamples(roundToInt(os1.getLatencyInSamples() + os2.getLatencyInSamples()));
-        env = 0; smoothTime = *s.getRawParameterValue("tTime");
+        for (auto& d : drives) d.reset((float) rate * 4);
+        for (auto& g : geq) g.prepare(spec);
+        conv.prepare(spec); shifter.setMaximumDelayInSamples((int) rate / 10); shifter.prepare(spec);
+        env = 0; phase = vibe = 0; smoothTime = *s.getRawParameterValue("tTime");
     }
     void releaseResources() override {}
 
@@ -78,6 +91,20 @@ public:
             comp.setThreshold(-12.f - 28.f * k); comp.setRatio(4.f); comp.setAttack(8.f); comp.setRelease(180.f);
             comp.process(ctx); block.multiplyBy(Decibels::decibelsToGain(12.f * k));
         }
+        if (get("hOn") > .5f) {
+            const float step = (1.f - std::pow(2.f, get("hSemi") / 12.f)) / (float) (sr * .04), mix = get("hMix");
+            for (int i = 0; i < n; ++i) {
+                phase += step; phase -= std::floor(phase);
+                for (int c = 0; c < ch; ++c) {
+                    const float x = buf.getSample(c, i); shifter.pushSample(c, x); float w = 0;
+                    for (int h = 0; h < 2; ++h) {
+                        const float q = std::fmod(phase + .5f * h, 1.f);
+                        w += std::pow(std::sin(MathConstants<float>::pi * q), 2.f) * shifter.popSample(c, 1 + q * (float) (sr * .04), h == 1);
+                    }
+                    buf.setSample(c, i, x + mix * (w - x));
+                }
+            }
+        }
         if (get("wOn") > .5f) {
             const float pos = get("wPos"), au = get("wAuto");
             for (int i = 0; i < n; ++i) {
@@ -89,17 +116,15 @@ public:
         if (get("dOn") > .5f) {
             const int type = (int) get("dType");
             const float g = get("dGain"), t = get("dTone"), lvl = get("dLvl");
-            run(pre, C::makeHighPass(sr, type == 0 ? 450.f : type == 2 ? 60.f : 140.f));
-            run(mid, C::makePeakFilter(sr, 800.f, .7f, type == 0 ? 2.5f : type == 1 ? 1.8f : 1.f));
-            shape(os1, block, [type, g](float x) {
-                if (type == 0) return std::tanh(x * (3.f + 40.f * g));
-                if (type == 1) { float y = x * (4.f + 70.f * g); return y > 0 ? std::tanh(y) : std::tanh(y * .7f) / .85f; }
-                if (type == 2) return std::tanh(3.f * std::tanh(x * (10.f + 150.f * g)));
-                return jlimit(-.8f, .8f, x * (5.f + 90.f * g));
-            });
-            run(tone, C::makeLowPass(sr, 1200.f * std::pow(6.f, t)));
-            run(scoop, C::makePeakFilter(sr, 800.f, .6f, type == 2 ? .4f : 1.f));
-            block.multiplyBy(lvl * .6f);
+            auto up = os1.processSamplesUp(block);
+            for (size_t c = 0; c < up.getNumChannels(); ++c) {
+                auto* d = up.getChannelPointer(c); auto& m = drives[c];
+                for (size_t i = 0; i < up.getNumSamples(); ++i)
+                    d[i] = type == 0 ? .8f * m.screamer(d[i], g, t) : type == 1 ? .5f * m.governor(d[i], g, t)
+                         : type == 2 ? .8f * m.muff(d[i], g, t) : 1.6f * m.ds1(d[i], g, t);
+            }
+            os1.processSamplesDown(block);
+            block.multiplyBy(lvl);
         }
         // Amp: preamp, tone stack, cabinet
         const float ag = 1.f + 30.f * get("aGain") * get("aGain");
@@ -107,13 +132,37 @@ public:
         run(bass, C::makeLowShelf(sr, 150.f, .7f, Decibels::decibelsToGain(get("aBass"))));
         run(amid, C::makePeakFilter(sr, 750.f, .7f, Decibels::decibelsToGain(get("aMid"))));
         run(treble, C::makeHighShelf(sr, 2500.f, .7f, Decibels::decibelsToGain(get("aTre"))));
+        if (get("gOn") > .5f)
+            for (int i = 0; i < 10; ++i)
+                run(geq[i], C::makePeakFilter(sr, jmin(31.25f * (float) (1 << i), (float) sr * .45f), 1.4f, Decibels::decibelsToGain(get(("g" + String(i)).toRawUTF8()))));
+        if (irLoaded) conv.process(ctx); else {
         run(cabHp, C::makeHighPass(sr, 85.f));
         run(cabPk, C::makePeakFilter(sr, 2400.f, 1.f, 1.6f));
         run(cabLp1, C::makeLowPass(sr, 5000.f, .8f));
         run(cabLp2, C::makeLowPass(sr, 5500.f));
+        }
         block.multiplyBy(get("aVol") * .8f);
 
-        if (get("mOn") > .5f) {
+        if (get("mOn") > .5f && get("mType") > 1.5f) {
+            const float caps[4] { 15e-9f, 220e-9f, 470e-12f, 4.7e-9f };
+            const float rate = .5f + get("mRate") * 7.f, dep = get("mDep"), mix = get("mMix");
+            for (int i = 0; i < n; ++i) {
+                vibe += rate / (float) sr; vibe -= std::floor(vibe);
+                // lamp + LDR: resistance swings unevenly
+                const float light = .5f + .5f * std::sin(MathConstants<float>::twoPi * vibe);
+                const float R = 100e3f * std::pow(.08f, dep * light * light);
+                for (int c = 0; c < ch; ++c) {
+                    float x = buf.getSample(c, i), w = x;
+                    for (int k = 0; k < 4; ++k) {
+                        const float f = jmin(1.f / (MathConstants<float>::twoPi * R * caps[k]), (float) sr * .45f);
+                        const float g = std::tan(MathConstants<float>::pi * f / (float) sr), a = (g - 1) / (g + 1);
+                        const float o = a * w + ap[c][k]; ap[c][k] = w - a * o; w = o;
+                    }
+                    buf.setSample(c, i, x + mix * (w - x) );
+                }
+            }
+        }
+        else if (get("mOn") > .5f) {
             const bool fl = get("mType") > .5f;
             mod.setRate(.05f + get("mRate") * (fl ? 2.f : 5.f)); mod.setDepth(get("mDep") * (fl ? .8f : .4f));
             mod.setCentreDelay(fl ? 2.f : 9.f); mod.setFeedback(fl ? .6f : 0.f); mod.setMix(get("mMix"));
@@ -150,9 +199,14 @@ public:
     void changeProgramName(int, const String&) override {}
     void getStateInformation(MemoryBlock& d) override { if (auto x = s.copyState().createXml()) copyXmlToBinary(*x, d); }
     void setStateInformation(const void* d, int size) override {
-        if (auto x = getXmlFromBinary(d, size)) s.replaceState(ValueTree::fromXml(*x));
+        if (auto x = getXmlFromBinary(d, size)) { s.replaceState(ValueTree::fromXml(*x)); loadIR(File(s.state["ir"].toString())); }
     }
     int current = 0;
+    void loadIR(const File& f) {
+        if (! f.existsAsFile()) return;
+        conv.loadImpulseResponse(f, dsp::Convolution::Stereo::yes, dsp::Convolution::Trim::yes, 0);
+        irLoaded = true; s.state.setProperty("ir", f.getFullPathName(), nullptr);
+    }
 private:
     using Filter = dsp::ProcessorDuplicator<dsp::IIR::Filter<float>, dsp::IIR::Coefficients<float>>;
     template <typename F> static void shape(dsp::Oversampling<float>& os, dsp::AudioBlock<float>& b, F f) {
@@ -161,6 +215,12 @@ private:
             for (size_t i = 0; i < up.getNumSamples(); ++i) up.getChannelPointer(c)[i] = f(up.getChannelPointer(c)[i]);
         os.processSamplesDown(b);
     }
+    Drive drives[2];
+    Filter geq[10];
+    dsp::Convolution conv;
+    std::atomic<bool> irLoaded { false };
+    dsp::DelayLine<float, dsp::DelayLineInterpolationTypes::Linear> shifter;
+    float phase = 0, vibe = 0, ap[2][4] {};
     double sr = 44100;
     float env = 0, smoothTime = 400, lp[2] {};
     Filter pre, mid, tone, scoop, bass, amid, treble, cabHp, cabPk, cabLp1, cabLp2;
@@ -174,6 +234,22 @@ private:
                              os2 { 2, 2, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR };
 };
 
+struct Stomp : LookAndFeel_V4 {
+    void drawToggleButton(Graphics& g, ToggleButton& b, bool, bool down) override {
+        auto r = b.getLocalBounds().toFloat();
+        g.setColour(b.getToggleState() ? Colours::red : Colour(0xff401010)); g.fillEllipse(4, r.getCentreY() - 6, 12, 12);
+        auto k = r.removeFromRight(r.getHeight()).reduced(down ? 4.f : 2.f);
+        g.setGradientFill(ColourGradient(Colours::white, k.getX(), k.getY(), Colours::darkgrey, k.getRight(), k.getBottom(), false));
+        g.fillEllipse(k); g.setColour(Colours::black); g.drawEllipse(k.reduced(5), 1.5f);
+    }
+    void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider&) override {
+        auto r = Rectangle<int>(x, y, w, h).toFloat().withSizeKeepingCentre(44, 44);
+        g.setColour(Colour(0xff111111)); g.fillEllipse(r);
+        g.setColour(Colours::silver); g.drawEllipse(r.reduced(2), 2);
+        Path p; p.addRectangle(-2, -21, 4, 13);
+        g.setColour(Colours::white); g.fillPath(p, AffineTransform::rotation(a0 + pos * (a1 - a0)).translated(r.getCentre()));
+    }
+};
 struct Pedal : Component {
     String title; Colour colour;
     OwnedArray<Slider> knobs; OwnedArray<Label> names; std::unique_ptr<ToggleButton> sw; std::unique_ptr<ComboBox> type;
@@ -185,7 +261,7 @@ struct Pedal : Component {
             k->setPopupDisplayEnabled(true, false, nullptr); addAndMakeVisible(k); addAndMakeVisible(l);
             sa.add(new APVTS::SliderAttachment(s, id, *k));
         }
-        if (on) { sw = std::make_unique<ToggleButton>("ON"); addAndMakeVisible(*sw); ba = std::make_unique<APVTS::ButtonAttachment>(s, on, *sw); }
+        if (on) { sw = std::make_unique<ToggleButton>(); addAndMakeVisible(*sw); ba = std::make_unique<APVTS::ButtonAttachment>(s, on, *sw); }
         if (typeId) {
             type = std::make_unique<ComboBox>(); addAndMakeVisible(*type);
             type->addItemList(dynamic_cast<AudioParameterChoice*>(s.getParameter(typeId))->choices, 1);
@@ -194,6 +270,8 @@ struct Pedal : Component {
     }
     void paint(Graphics& g) override {
         g.setColour(colour); g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(4), 10);
+        g.setColour(Colours::silver);
+        for (float px : { 10.f, getWidth() - 17.f }) for (float py : { 10.f, getHeight() - 17.f }) g.fillEllipse(px, py, 7, 7);
         g.setColour(Colours::white); g.setFont(18.f); g.drawText(title, 0, 10, getWidth(), 22, Justification::centred);
     }
     void resized() override {
@@ -215,6 +293,20 @@ public:
         box.setSelectedId(r.current + 1, dontSendNotification);
         box.onChange = [&r, this] { r.loadPreset(box.getSelectedId() - 1); };
         addAndMakeVisible(box);
+        setLookAndFeel(&look);
+        addAndMakeVisible(ir); addAndMakeVisible(eqOn);
+        ir.onClick = [&r, this] {
+            chooser = std::make_unique<FileChooser>("Cabinet IR", File(), "*.wav;*.aif;*.aiff");
+            chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                                 [&r](const FileChooser& f) { r.loadIR(f.getResult()); });
+        };
+        eqAtt = std::make_unique<APVTS::ButtonAttachment>(s, "gOn", eqOn);
+        for (int i = 0; i < 10; ++i) {
+            auto* k = eq.add(new Slider(Slider::LinearVertical, Slider::NoTextBox)); addAndMakeVisible(k);
+            k->setPopupDisplayEnabled(true, false, this);
+            eqs.add(new APVTS::SliderAttachment(s, "g" + String(i), *k));
+        }
+        add(new Pedal(s, "WHAMMY", Colour(0xffb01030), "hOn", nullptr, {{"hSemi","Pitch"},{"hMix","Mix"}}));
         add(new Pedal(s, "COMP", Colour(0xff9b2c2c), "cOn", nullptr, {{"cSus","Sustain"}}));
         add(new Pedal(s, "WAH", Colour(0xff333333), "wOn", nullptr, {{"wPos","Pedal"},{"wAuto","Auto"}}));
         add(new Pedal(s, "DRIVE", Colour(0xff2f7d46), "dOn", "dType", {{"dGain","Drive"},{"dTone","Tone"},{"dLvl","Level"}}));
@@ -222,15 +314,25 @@ public:
         add(new Pedal(s, "MOD", Colour(0xff5b3a8c), "mOn", "mType", {{"mRate","Rate"},{"mDep","Depth"},{"mMix","Mix"}}));
         add(new Pedal(s, "DELAY", Colour(0xff1f5f8b), "tOn", nullptr, {{"tTime","Time"},{"tFb","Repeats"},{"tMix","Mix"}}));
         add(new Pedal(s, "REVERB", Colour(0xff2a6f73), "rOn", nullptr, {{"rSize","Size"},{"rMix","Mix"}}));
-        setSize(880, 540);
+        setSize(1000, 690);
     }
-    void paint(Graphics& g) override { g.fillAll(Colour(0xff151515)); }
+    ~Editor() override { setLookAndFeel(nullptr); }
+    void paint(Graphics& g) override {
+        g.fillAll(Colour(0xff151515)); g.setColour(Colours::white);
+        const char* hz[] { "31","62","125","250","500","1k","2k","4k","8k","16k" };
+        for (int i = 0; i < 10; ++i) g.drawText(hz[i], 100 + i * 80, 666, 60, 18, Justification::centred);
+        g.drawText("10-BAND EQ", 10, 560, 90, 20, Justification::left);
+    }
     void resized() override {
-        box.setBounds(10, 10, 260, 28);
-        for (int i = 0; i < pedals.size(); ++i) pedals[i]->setBounds((i % 4) * 220, 46 + (i / 4) * 246, 220, 246);
+        box.setBounds(10, 10, 260, 28); ir.setBounds(280, 10, 140, 28);
+        eqOn.setBounds(20, 590, 60, 30);
+        for (int i = 0; i < 10; ++i) eq[i]->setBounds(100 + i * 80, 545, 60, 120);
+        for (int i = 0; i < pedals.size(); ++i) pedals[i]->setBounds((i % 5) * 200, 46 + (i / 5) * 246, 200, 246);
     }
 private:
     void add(Pedal* p) { pedals.add(p); addAndMakeVisible(p); }
+    Stomp look; TextButton ir { "Load Cab IR" }; ToggleButton eqOn; std::unique_ptr<FileChooser> chooser;
+    OwnedArray<Slider> eq; OwnedArray<APVTS::SliderAttachment> eqs; std::unique_ptr<APVTS::ButtonAttachment> eqAtt;
     ComboBox box; OwnedArray<Pedal> pedals;
 };
 
